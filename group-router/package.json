@@ -1,0 +1,16 @@
+{
+  "name": "group-router",
+  "version": "0.1.0",
+  "description": "本地多 Agent 群聊路由与汇总官状态机（监听 AgentChatBus 并按分工路由唤醒）",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node ./cli.mjs start",
+    "dry-run": "node ./cli.mjs start --dry-run",
+    "status": "node ./cli.mjs status",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

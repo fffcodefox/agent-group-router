@@ -1,0 +1,13 @@
+# 运行态与隐私配置（严禁提交）
+config.json
+state.json
+*.lock
+*.sqlite
+*.db
+*.log
+.env
+.env.*
+wake-token
+node_modules/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,40 @@
+{
+  "busUrl": "http://127.0.0.1:39765",
+  "stateFile": "./state.json",
+  "bridgeRoot": "<PATH_TO_MULTI_AGENT_BRIDGE>",
+  "pollIntervalMs": 5000,
+  "autoSwitchIntervalMs": 15000,
+  "autoAttachNewThreads": true,
+  "defaultDesktopMembers": ["codex", "gemini", "dsh", "claude"],
+  "defaultWorkspace": "./workspace",
+  "roundTimeoutMs": 90000,
+  "maxAutoHops": 2,
+  "trustedHumanAuthors": ["human"],
+  "threads": {
+    "<THREAD_UUID>": {
+      "taskId": "example-task",
+      "summaryOwner": "codex",
+      "waitForAllReplies": true,
+      "routeMode": "workspace",
+      "autoSwitch": {
+        "enabled": true,
+        "workspace": "./workspace",
+        "intervalMs": 15000
+      },
+      "members": {
+        "codex": {
+          "transport": "codex-bridge",
+          "sessionId": "",
+          "chatAgentId": "<CODEX_AGENT_UUID>",
+          "aliases": ["codex", "Codex"]
+        },
+        "gemini": {
+          "transport": "antigravity-bridge",
+          "sessionId": "",
+          "chatAgentId": "<GEMINI_AGENT_UUID>",
+          "aliases": ["gemini", "Gemini", "Antigravity"]
+        }
+      }
+    }
+  }
+}
