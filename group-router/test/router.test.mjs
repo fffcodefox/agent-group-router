@@ -1,11 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { startControlApi } from '../lib/control-api.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { StateStore } from '../lib/state.mjs';
 import { GroupRouter, parseMentions } from '../lib/router.mjs';
 import { SessionDiscovery, matchesWorkspace, normalizeWorkspacePath } from '../lib/discovery.mjs';
+
+const cliPath = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 
 /**
  * 构造测试用的临时配置与模拟适配层，记录所有投递调用。
@@ -171,59 +178,31 @@ test('只 @ 未被设为默认主责的成员（如 @Gemini @DSH）时，绝不�
   assert.equal(delivered.some((d) => d.agentKey === 'codex'), false);
 });
 
-test('Agent->Agent 互相 @ 生效且受 maxAutoHops 熔断，单点 @DSH 回复后不唤醒 Codex', async () => {
-  const { store, adapters, delivered, config } = createHarness({
-    maxAutoHops: 2,
-    threads: {
-      't-1': {
-        taskId: 'pilot-task',
-        summaryOwner: 'codex',
-        members: {
-          codex: { transport: 'codex-bridge', sessionId: 'c-1', aliases: ['Codex'] },
-          gemini: { transport: 'antigravity-bridge', sessionId: 'g-1', aliases: ['Gemini'] },
-          dsh: { transport: 'dsh-desktop', sessionId: 'd-1', aliases: ['DSH'] },
-        },
-      },
-    },
+test('用户只点名一人时，回帖里的转点名和结构化提及均不触发二次群唤醒', async () => {
+  const harness = createHarness();
+  const { config, delivered } = harness;
+  const thread = config.threads['t-1'];
+  thread.members.gemini.chatAgentId = 'gemini-id';
+  const router = new GroupRouter(harness);
+  await router.handleMessage('t-1', thread, { seq: 1, role: 'user', author_name: 'human', content: '@Codex 处理' });
+  await router.handleMessage('t-1', thread, {
+    seq: 2, role: 'assistant', author_name: 'Codex', content: '@all 请 @Gemini 复核',
+    metadata: { mentions: ['gemini-id'] },
   });
-  const msgs = [
-    { seq: 1, role: 'user', author_name: 'human', content: '@DSH 先看下状态' },
-  ];
-  const fetchImpl = async () => ({ ok: true, json: async () => msgs });
-  const router = new GroupRouter({ config, store, adapters, fetchImpl });
-
-  // 1. 用户只 @DSH -> 仅唤醒 dsh
-  await router.syncThread('t-1');
-  assert.deepEqual(delivered.map((d) => d.agentKey), ['dsh']);
-
-  // 2. DSH 回帖并 @Gemini（第 1 跳）-> 自动唤醒 gemini，不叫 codex
-  msgs.push({ seq: 2, role: 'assistant', author_name: 'DSH', content: '状态正常，请 @Gemini 复核一下' });
-  await router.syncThread('t-1');
-  assert.deepEqual(delivered.map((d) => d.agentKey), ['dsh', 'gemini']);
-
-  // 3. Gemini 回帖并 @DSH（第 2 跳）-> 自动唤醒 dsh
-  msgs.push({ seq: 3, role: 'assistant', author_name: 'Gemini', content: '复核通过，@DSH 收到请确认' });
-  await router.syncThread('t-1');
-  assert.deepEqual(delivered.map((d) => d.agentKey), ['dsh', 'gemini', 'dsh']);
-
-  // 4. DSH 再 @Gemini（超过 maxAutoHops=2）-> 熔断不再触发
-  msgs.push({ seq: 4, role: 'assistant', author_name: 'DSH', content: '@Gemini 无限接力测试' });
-  await router.syncThread('t-1');
-  assert.equal(delivered.length, 3);
-  assert.equal(delivered.some((d) => d.agentKey === 'codex'), false);
+  assert.deepEqual(delivered.map(item => item.agentKey), ['codex']);
 });
 
 test('autoSwitch 按工作区过滤防串台，且旧会话投递失败时自动自愈重绑并重试', async () => {
-  assert.equal(normalizeWorkspacePath('X:\\ai_workspace\\'), 'x:/ai_workspace');
-  assert.equal(matchesWorkspace('X:\\ai_workspace', 'X:/ai_workspace'), true);
-  assert.equal(matchesWorkspace('X:\\SourceTree\\ds', 'X:/ai_workspace'), false);
+  assert.equal(normalizeWorkspacePath('X:\\sample-project\\'), process.platform === 'win32' ? 'x:/sample-project' : 'X:/sample-project');
+  assert.equal(matchesWorkspace('X:\\sample-project', 'X:/sample-project'), true);
+  assert.equal(matchesWorkspace('X:\\other-project\\ds', 'X:/sample-project'), false);
 
   const { store, delivered, config } = createHarness({
     threads: {
       't-1': {
         taskId: 'pilot-task',
         summaryOwner: 'codex',
-        autoSwitch: { enabled: true, workspace: 'X:/ai_workspace', intervalMs: 60_000 },
+        autoSwitch: { enabled: true, workspace: 'X:/sample-project', intervalMs: 60_000 },
         members: {
           codex: { transport: 'codex-bridge', sessionId: 'c-old', aliases: ['Codex'] },
           claude: { transport: 'claude-bridge', sessionId: 'cl-old', aliases: ['Claude'] },
@@ -235,33 +214,23 @@ test('autoSwitch 按工作区过滤防串台，且旧会话投递失败时自动
 
   // 模拟：codex 旧会话 c-old 失效，存在跨项目会话 c-other（应被过滤）和同工作区会话 c-new；
   // gemini 无 cwd 能力但旧会话 g-old 仍存活，不得误切；claude 尚未失效但在探测中被主动切换为 cl-new。
-  const mockDiscovery = {
-    async pickBestSession({ agentKey, currentSessionAlive }) {
-      const fakeList = {
-        codex: [
-          { id: 'c-other', cwd: 'X:/SourceTree/ds', hasCwd: true },
-          { id: 'c-new', cwd: 'X:/ai_workspace', hasCwd: true },
-        ],
-        claude: [
-          { id: 'cl-new', cwd: 'X:/ai_workspace', hasCwd: true },
-        ],
-        gemini: [
-          { id: 'g-other', cwd: '', hasCwd: false },
-        ],
-      };
-      const items = fakeList[agentKey] || [];
-      const hasCwd = items.some((i) => i.hasCwd);
-      if (hasCwd) {
-        return items.find((i) => matchesWorkspace(i.cwd, 'X:/ai_workspace')) || null;
-      }
-      return currentSessionAlive ? null : items[0] || null;
-    },
-  };
+  const mockDiscovery = new SessionDiscovery();
+  let codexAlive = true;
+  mockDiscovery.listSessions = async ({ agentKey }) => ({
+    codex: [
+      { id: 'c-other', cwd: 'X:/other-project/ds', hasCwd: true },
+      ...(codexAlive ? [{ id: 'c-old', cwd: 'X:/sample-project', hasCwd: true }] : []),
+      { id: 'c-new', cwd: 'X:/sample-project', hasCwd: true },
+    ],
+    claude: [{ id: 'cl-new', cwd: 'X:/sample-project', hasCwd: true }],
+    gemini: [{ id: 'g-old', cwd: '', hasCwd: false }],
+  })[agentKey] || [];
 
   let persisted = 0;
   const adapters = {
     async deliver({ agentKey, member, text, messageId }) {
       if (member.sessionId === 'c-old') {
+        codexAlive = false;
         return { status: 'failed', detail: '旧会话已关闭' };
       }
       delivered.push({ agentKey, sessionId: member.sessionId, text, messageId });
@@ -291,30 +260,29 @@ test('autoSwitch 按工作区过滤防串台，且旧会话投递失败时自动
   assert.ok(persisted >= 2);
   assert.deepEqual(
     delivered.map((d) => `${d.agentKey}:${d.sessionId}`).sort(),
-    ['claude:cl-new', 'codex:c-new', 'gemini:g-old'],
+    ['claude:cl-new', 'codex:c-new'],
   );
+
+  assert.equal(store.getDelivery('t-1:1:gemini:g-old').status, 'needs_manual_bind');
 
   // 直接验证 SessionDiscovery.pickBestSession 的工作区过滤与防误切逻辑
   const realDiscovery = new SessionDiscovery();
   realDiscovery.listSessions = async ({ agentKey }) => (
     agentKey === 'codex'
-      ? [{ id: 'c-other', cwd: 'X:/SourceTree/ds', hasCwd: true }]
+      ? [{ id: 'c-other', cwd: 'X:/other-project/ds', hasCwd: true }]
       : [{ id: 'g-any', cwd: '', hasCwd: false }]
   );
-  assert.equal(await realDiscovery.pickBestSession({ agentKey: 'codex', member: { transport: 'codex-bridge' }, workspace: 'X:/ai_workspace' }), null);
-  assert.equal(await realDiscovery.pickBestSession({ agentKey: 'gemini', member: { transport: 'antigravity-bridge' }, workspace: 'X:/ai_workspace', currentSessionAlive: true }), null);
-  assert.equal((await realDiscovery.pickBestSession({ agentKey: 'gemini', member: { transport: 'antigravity-bridge' }, workspace: 'X:/ai_workspace', currentSessionAlive: false }))?.id, 'g-any');
+  assert.equal(await realDiscovery.pickBestSession({ agentKey: 'codex', member: { transport: 'codex-bridge' }, workspace: 'X:/sample-project' }), null);
+  assert.equal(await realDiscovery.pickBestSession({ agentKey: 'gemini', member: { transport: 'antigravity-bridge' }, workspace: 'X:/sample-project', currentSessionAlive: true }), null);
+  assert.equal(await realDiscovery.pickBestSession({ agentKey: 'gemini', member: { transport: 'antigravity-bridge' }, workspace: 'X:/sample-project', currentSessionAlive: false }), null);
 });
 
 test('attachDesktopMember 支持新群聊热登记、自动绑定工作区会话并立即响应 @ 唤醒', async () => {
   const { store, adapters, delivered, config } = createHarness();
   let persisted = 0;
-  const mockDiscovery = {
-    async pickBestSession({ agentKey }) {
-      if (agentKey === 'dsh') return { id: 'dsh-new-session', cwd: 'X:/ai_workspace', hasCwd: true };
-      return null;
-    },
-  };
+  const mockDiscovery = new SessionDiscovery();
+  mockDiscovery.listSessions = async ({ agentKey }) =>
+    agentKey === 'dsh' ? [{ id: 'dsh-new-session', cwd: 'X:/sample-project', hasCwd: true }] : [];
 
   const msgs = [
     { seq: 1, role: 'user', author_name: 'human', content: '@DSH 新群聊测试开始' },
@@ -332,7 +300,7 @@ test('attachDesktopMember 支持新群聊热登记、自动绑定工作区会话
   const res = await router.attachDesktopMember({
     threadId: 't-new-thread',
     agentKey: 'dsh',
-    workspace: 'X:/ai_workspace',
+    workspace: 'X:/sample-project',
     topic: 'Thread261226-WMK',
     wakeNow: true,
   });
@@ -364,17 +332,17 @@ test('discoverAndAttachNewThreads 按基线仅原子接入新群，不纳历史�
     autoAttachNewThreads: true,
     autoAttachSince: '2026-12-26T05:00:00.000Z',
     defaultDesktopMembers: ['codex', 'gemini', 'dsh', 'claude'],
-    defaultWorkspace: 'X:/ai_workspace',
+    defaultWorkspace: 'X:/sample-project',
   });
   // 模拟一个已由用户手工清空成员的旧群
   config.threads['t-cleared'] = { taskId: 'cleared', summaryOwner: '', members: {} };
 
-  // 模拟仅 codex 在线，其余三端未启动（返回 null）
-  const mockDiscovery = {
-    async pickBestSession({ agentKey }) {
-      return agentKey === 'codex' ? { id: 'c-live', cwd: 'X:/ai_workspace', hasCwd: true } : null;
-    },
-  };
+  // 仅 codex 命中目录，另有一个不提供目录的活跃 Gemini 会话。
+  const mockDiscovery = new SessionDiscovery();
+  mockDiscovery.listSessions = async ({ agentKey }) => ({
+    codex: [{ id: 'c-live', cwd: 'X:/sample-project', hasCwd: true }],
+    gemini: [{ id: 'g-unknown', cwd: '', hasCwd: false }],
+  })[agentKey] || [];
 
   let persisted = 0;
   const fetchImpl = async () => ({
@@ -384,7 +352,7 @@ test('discoverAndAttachNewThreads 按基线仅原子接入新群，不纳历史�
         { id: 't-1', topic: '已有群', status: 'discuss', created_at: '2026-12-26T06:00:00.000Z' },
         { id: 't-legacy-old', topic: '启用前旧群', status: 'discuss', created_at: '2026-12-26T04:00:00.000Z' },
         { id: 't-cleared', topic: '已清空群', status: 'discuss', created_at: '2026-12-26T06:00:00.000Z' },
-        { id: 't-brand-new', topic: '全新群', status: 'discuss', created_at: '2026-12-26T05:30:00.000Z', workspace: 'X:/ai_workspace' },
+        { id: 't-brand-new', topic: '全新群', status: 'discuss', created_at: '2026-12-26T05:30:00.000Z', workspace: 'X:/sample-project' },
       ],
     }),
   });
@@ -405,6 +373,138 @@ test('discoverAndAttachNewThreads 按基线仅原子接入新群，不纳历史�
   assert.deepEqual(Object.keys(config.threads['t-brand-new'].members).sort(), ['claude', 'codex', 'dsh', 'gemini']);
   assert.equal(config.threads['t-brand-new'].members.codex.sessionId, 'c-live');
   assert.equal(config.threads['t-brand-new'].members.dsh.sessionId, '');
+  assert.equal(config.threads['t-brand-new'].members.gemini.sessionId, '');
+  assert.equal(config.threads['t-brand-new'].routeMode, 'workspace');
   // 已清空的旧群绝不被重新补回成员
   assert.deepEqual(Object.keys(config.threads['t-cleared'].members), []);
+});
+
+function routingHarness() {
+  const harness = createHarness({ threads: {} });
+  const sessions = {
+    codex: [
+      { id: 'other', cwd: '/other', hasCwd: true },
+      { id: 'same', cwd: '/project', hasCwd: true },
+    ],
+    gemini: [{ id: 'unknown', cwd: '', hasCwd: false }],
+  };
+  const discovery = new SessionDiscovery();
+  discovery.listSessions = async ({ agentKey }) => sessions[agentKey] || [];
+  const router = new GroupRouter({ ...harness, discovery });
+  const configure = (routeMode) => router.setThreadRouteMode({
+    threadId: 'demo', workspace: '/project', routeMode, members: ['codex', 'gemini'],
+  });
+  const send = (seq, content) => router.handleMessage('demo', harness.config.threads.demo, {
+    seq, content, role: 'user', author: 'human',
+  });
+  return { ...harness, router, sessions, configure, send };
+}
+
+test('指定目录拦截仍存活的旧绑定，当前会话模式可显式切换且回切不保留未知目录', async () => {
+  const { router, config, configure, delivered, send } = routingHarness();
+  const { bindings } = await configure('workspace');
+  assert.equal(bindings.gemini.needsManualBind, true);
+  const thread = config.threads.demo;
+  thread.members.codex.sessionId = 'other';
+  thread.members.codex.autoSwitch = false;
+  thread.members.gemini.sessionId = 'unknown';
+  await send(1, '@all 测试');
+  assert.equal(delivered.length, 0);
+  const attached = await router.attachDesktopMember({ threadId: 'demo', agentKey: 'gemini', workspace: '/other' });
+  assert.equal(attached.workspace, '/project');
+  assert.equal(attached.needsManualBind, true);
+  assert.equal(delivered.length, 0);
+
+  await configure('current');
+  await send(2, '@all 测试');
+  assert.deepEqual(delivered.map(item => item.sessionId), ['other', 'unknown']);
+  await configure('workspace');
+  await send(3, '@all 测试');
+  assert.deepEqual(delivered.map(item => item.sessionId), ['other', 'unknown', 'same']);
+});
+
+test('新对话仅捕获同目录新会话，旧会话在重绑和失联自愈时仍被排除', async () => {
+  const { router, sessions, config, configure, delivered, send } = routingHarness();
+  await configure('new');
+  const thread = config.threads.demo;
+  sessions.codex.unshift({ id: 'wrong-new', cwd: '/other', hasCwd: true });
+  sessions.gemini.unshift({ id: 'another', cwd: '', hasCwd: false });
+  const refresh = () => router.maybeAutoSwitchThread('demo', thread, { force: true });
+  await refresh();
+  assert.equal(thread.members.codex.sessionId, '');
+  assert.equal(thread.members.gemini.sessionId, '');
+  sessions.codex.unshift({ id: 'right-new', cwd: '/project', hasCwd: true });
+  await refresh();
+  sessions.codex.unshift({ id: 'right-newer', cwd: '/project', hasCwd: true });
+  await refresh();
+  await send(1, '@Codex 测试');
+  assert.equal(delivered[0].sessionId, 'right-new');
+  sessions.codex = sessions.codex.slice(2);
+  await send(2, '@Codex 测试');
+  assert.equal(delivered.length, 1);
+});
+
+test('手工绑定必须对应当前会话、目录和传输端，不能豁免已知目录冲突', async () => {
+  const { configure, config, tmpDir, send, delivered, sessions } = routingHarness();
+  await configure('workspace');
+  const configFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify(config));
+  execFileSync(process.execPath, [cliPath, 'bind',
+    '--thread', 'demo', '--agent', 'gemini', '--session', 'unknown', '--config', configFile]);
+  config.threads = JSON.parse(fs.readFileSync(configFile, 'utf8')).threads;
+  await send(1, '@Gemini 测试');
+  assert.equal(delivered.length, 1);
+  config.threads.demo.autoSwitch.workspace = '/other';
+  await send(2, '@Gemini 测试');
+  assert.equal(delivered.length, 1);
+  config.threads.demo.autoSwitch.workspace = '/project';
+  sessions.gemini[0] = { id: 'unknown', hasCwd: true, cwd: '/other' };
+  await send(3, '@Gemini 测试');
+  assert.equal(delivered.length, 1);
+});
+
+test('运行中的手工绑定校验本机调用、会话和目录，成功后即时生效', async (context) => {
+  const { router, configure, config, tmpDir, send, delivered } = routingHarness();
+  await configure('workspace');
+  const server = startControlApi({ router, port: 0, bindingKey: 'test-cli' });
+  context.after(() => server.close());
+  await once(server, 'listening');
+  config.controlPort = server.address().port;
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  fs.writeFileSync(path.join(tmpDir, 'router.lock'), JSON.stringify({
+    pid: process.pid, configPath, bindingKey: 'test-cli',
+  }));
+  router.onConfigPersist = state => fs.writeFileSync(configPath, JSON.stringify(state));
+  const request = await fetch(`http://127.0.0.1:${config.controlPort}/api/cli-binding`, { method: 'POST' });
+  assert.equal(request.status, 403);
+  const bind = (agent, session) => promisify(execFile)(process.execPath, [
+    cliPath, 'bind', '--thread', 'demo', '--agent', agent, '--session', session, '--config', configPath,
+  ]);
+  await assert.rejects(bind('codex', 'other'), /无法核对会话/);
+  await bind('gemini', 'unknown');
+  await send(1, '@Gemini 请检查');
+  assert.equal(delivered[0].sessionId, 'unknown');
+  assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).threads.demo.members.gemini.sessionId, 'unknown');
+});
+
+test('路由持久化失败不改变原绑定，切换期间不能把排队消息发给旧成员', async () => {
+  const { router, configure, send, delivered, config } = routingHarness();
+  await configure('workspace');
+  router.onConfigPersist = async () => { throw Error('保存失败'); };
+  await assert.rejects(configure('current'), /保存失败/);
+  assert.equal(config.threads.demo.routeMode, 'workspace');
+  router.onConfigPersist = null;
+  let resume;
+  const waiting = new Promise(resolve => { resume = resolve; });
+  const list = router.discovery.listSessions;
+  router.discovery.listSessions = async (query) => {
+    await waiting;
+    return list(query);
+  };
+  const sending = send(1, '@Codex 测试');
+  await router.detachDesktopMember({ threadId: 'demo', agentKey: 'codex' });
+  resume();
+  await sending;
+  assert.equal(delivered.length, 0);
 });

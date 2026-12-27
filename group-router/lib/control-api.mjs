@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { describeBinding, routeModeOf } from './discovery.mjs';
+import { handleApprovalRequest } from '../approval/group.mjs';
 
 const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:39765',
@@ -69,7 +71,7 @@ function readJsonBody(req) {
  * 启动仅监听 127.0.0.1 的 Group Router 本地管理 API，
  * 供 AgentChatBus 网页端「添加代理」弹窗动态登记新群并接入桌面版成员。
  */
-export function startControlApi({ router, port = 39766, logger = console }) {
+export function startControlApi({ router, port = 39766, logger = console, bindingKey }) {
   const server = http.createServer(async (req, res) => {
     try {
       const origin = String(req.headers.origin || '');
@@ -85,6 +87,16 @@ export function startControlApi({ router, port = 39766, logger = console }) {
 
       const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
 
+      if (await handleApprovalRequest(req, res, url, { sendJson, readJsonBody, router })) return;
+      if (req.method === 'POST' && url.pathname === '/api/cli-binding') {
+        if (origin || !bindingKey || req.headers['x-binding-key'] !== bindingKey) {
+          sendJson(req, res, 403, { ok: false, error: '仅接受当前路由器的本机绑定命令' });
+          return;
+        }
+        await router.bindSession(await readJsonBody(req));
+        sendJson(req, res, 200, { ok: true });
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(req, res, 200, { ok: true, service: 'group-router-control', port });
         return;
@@ -94,17 +106,10 @@ export function startControlApi({ router, port = 39766, logger = console }) {
         const threadId = String(url.searchParams.get('threadId') || '').trim();
         const threadCfg = threadId ? router.config.threads?.[threadId] : null;
         const attached = threadCfg ? Object.keys(threadCfg.members || {}) : [];
-        const routeMode = threadCfg?.routeMode
-          || (threadCfg?.autoSwitch?.enabled === false ? 'current' : 'workspace');
+        const routeMode = routeModeOf(threadCfg);
         const bindings = {};
-        if (threadCfg?.members) {
-          for (const [k, m] of Object.entries(threadCfg.members)) {
-            bindings[k] = {
-              sessionId: m?.sessionId || '',
-              workspace: m?.workspace || threadCfg?.autoSwitch?.workspace || '',
-              pendingNew: Boolean(routeMode === 'new' && !m?.sessionId),
-            };
-          }
+        for (const [key, member] of Object.entries(threadCfg?.members || {})) {
+          bindings[key] = describeBinding(threadCfg, member);
         }
         // 汇总常用目录列表，供前端必填下拉快选
         const wsSet = new Set([

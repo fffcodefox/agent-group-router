@@ -28,9 +28,6 @@
     { value: 'new', label: '开启新对话（隔离旧会话，仅绑新窗口）', shortLabel: '开启新对话' },
   ];
 
-  // 记录建群弹窗提交时用户选定的路由模式，用于拦截 POST /api/threads 成功后自动绑定
-  let pendingCreateRoute = null;
-
   const DESKTOP_OPTIONS = [
     { key: 'codex', value: 'desktop:codex', label: 'Codex Desktop（桌面版）', shortLabel: 'Codex', chatAgentId: '00000000-0000-0000-0000-000000000001', emoji: '🏺' },
     { key: 'gemini', value: 'desktop:gemini', label: 'Gemini / Antigravity（桌面版）', shortLabel: 'Gemini', chatAgentId: '00000000-0000-0000-0000-000000000002', emoji: '🌲' },
@@ -76,30 +73,6 @@
         const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
         const urlStr = typeof input === 'string' ? input : (input instanceof Request ? input.url : '');
 
-        // 拦截新建主题 POST /api/threads 响应，自动应用用户在弹窗中必填选择的路由模式
-        if (method === 'POST' && /\/api\/threads(?:$|\?)/.test(urlStr) && response.ok && pendingCreateRoute) {
-          const captured = pendingCreateRoute;
-          pendingCreateRoute = null;
-          response.clone().json().then((created) => {
-            const newTid = String(created?.id || created?.thread?.id || '').trim();
-            if (!newTid) return;
-            rawFetch(`${CONTROL_API}/api/threads/${encodeURIComponent(newTid)}/route-mode`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                routeMode: captured.routeMode,
-                workspace: captured.workspace,
-                topic: String(created?.topic || created?.thread?.topic || '').trim(),
-              }),
-            }).then(() => {
-              if (getActiveThreadId() === newTid) {
-                refreshQuickbar(newTid, { allowRetry: false });
-              }
-            }).catch(() => {});
-          }).catch(() => {});
-          return response;
-        }
-
         const match = method === 'GET' ? /\/api\/threads\/([^/?#]+)\/agents(?:$|\?)/.exec(urlStr) : null;
         if (!match || !response.ok) return response;
 
@@ -129,13 +102,13 @@
           const full = globalById.get(meta.chatAgentId);
           merged.push(
             full
-              ? { ...full, is_online: full.is_online ?? true }
+              ? { ...full, is_online: full.is_online ?? null }
               : {
                   id: meta.chatAgentId,
                   name: `${meta.shortLabel} Desktop`,
                   display_name: meta.shortLabel,
                   emoji: meta.emoji,
-                  is_online: true,
+                  is_online: null,
                 },
           );
           seenIds.add(meta.chatAgentId);
@@ -232,7 +205,8 @@
       const btn = bar.querySelector(`button[data-agent="${item.key}"]`);
       if (!btn) continue;
       const active = quickState.attached.has(item.key);
-      btn.textContent = `${active ? '✓ ' : '+ '}${item.shortLabel}`;
+      const manual = active && quickState.bindings[item.key]?.needsManualBind;
+      btn.textContent = manual ? item.shortLabel + ' 待手动绑定' : `${active ? '✓ ' : '+ '}${item.shortLabel}`;
       btn.style.background = active ? 'rgba(34,197,94,0.22)' : 'rgba(148,163,184,0.12)';
       btn.style.borderColor = active ? 'rgba(34,197,94,0.65)' : 'rgba(148,163,184,0.35)';
       btn.style.color = active ? '#bbf7d0' : '#cbd5e1';
@@ -246,38 +220,129 @@
       autoCheck.checked = Boolean(quickState.autoAttachNewThreads);
     }
 
+    const draft = routeSaves.get(getActiveThreadId())?.payload;
+    const mode = draft?.routeMode || quickState.routeMode;
     const modeSelect = bar.querySelector(`#${QUICKBAR_ID}-mode`);
     if (modeSelect && document.activeElement !== modeSelect) {
-      modeSelect.value = quickState.routeMode || 'workspace';
+      modeSelect.value = mode;
     }
     const wsInput = bar.querySelector(`#${QUICKBAR_ID}-ws`);
     if (wsInput && document.activeElement !== wsInput) {
-      wsInput.value = quickState.defaultWorkspace || DEFAULT_WORKSPACE;
-      wsInput.style.display = (quickState.routeMode === 'current') ? 'none' : 'inline-block';
+      wsInput.value = draft?.workspace ?? quickState.defaultWorkspace;
+      wsInput.style.display = (mode === 'current') ? 'none' : 'inline-block';
     }
+  }
+
+  // 每个群独立保存失败状态，切换群后不会覆盖其他群的目录或重试目标。
+  const routeSaves = new Map();
+  let refreshVersion = 0;
+
+  async function routeRequest(path, options) {
+    let response;
+    try {
+      response = await rawFetch(CONTROL_API + path, { ...options, signal: AbortSignal.timeout(15000) });
+    } catch (error) {
+      throw new Error(error.name === 'TimeoutError' ? '控制端口 39766 超时' : '无法连接控制端口 39766');
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${data?.error || response.statusText}`.trim());
+    }
+    if (data?.ok !== true) throw new Error(data?.error || '控制端返回无效结果');
+    return data;
+  }
+
+  async function readRoute(threadId) {
+    const data = await routeRequest(`/api/desktop-agents?threadId=${encodeURIComponent(threadId)}`);
+    if (data.threadId !== threadId) throw new Error('回读的群与当前群不一致');
+    return data;
+  }
+
+  function renderRouteStatus() {
+    const threadId = getActiveThreadId();
+    const state = routeSaves.get(threadId);
+    const status = document.getElementById(`${QUICKBAR_ID}-route-status`);
+    const retry = document.getElementById(`${QUICKBAR_ID}-retry`);
+    if (!status || !retry) return;
+    if (state) setQuickStatus('');
+    status.textContent = state?.message || '';
+    status.style.color = state?.pending ? '#93c5fd' : '#f87171';
+    retry.hidden = !state || state.pending;
+    retry.textContent = state?.saved ? '重试回读' : '重试保存';
+    const apply = document.getElementById(`${QUICKBAR_ID}-apply`);
+    apply.disabled = Boolean(state?.pending);
+  }
+
+  async function saveRoute(threadId, payload, saved = false) {
+    if (routeSaves.get(threadId)?.pending) return;
+    const state = { payload, saved, pending: true, message: '正在核对路由设置…' };
+    routeSaves.set(threadId, state);
+    renderRouteStatus();
+    try {
+      if (!saved) {
+        await routeRequest(`/api/threads/${encodeURIComponent(threadId)}/route-mode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        // 写入已确认后仅重试读取，避免再次执行“开启新对话”而排除刚绑定的窗口。
+        state.saved = true;
+      }
+      const data = await readRoute(threadId);
+      if (data.routeMode !== payload.routeMode ||
+          (payload.routeMode !== 'current' && data.defaultWorkspace !== payload.workspace)) {
+        state.saved = false;
+        throw new Error('回读的模式或目录与提交值不同');
+      }
+      routeSaves.delete(threadId);
+      if (threadId === getActiveThreadId()) {
+        refreshVersion++;
+        updateQuickbar(data);
+        setQuickStatus(payload.routeMode === 'new' ? '已保存，等待同目录的新会话' : '路由已保存');
+      }
+    } catch (error) {
+      state.pending = false;
+      state.message = `${state.saved ? '路由已提交，回读失败' : '路由保存失败'}：${error.message}`;
+    } finally {
+      renderRouteStatus();
+    }
+  }
+
+  function updateQuickbar(data) {
+    quickState.threadId = data.threadId;
+    quickState.online = true;
+    quickState.attached = new Set(Array.isArray(data.attached) ? data.attached : []);
+    quickState.routeMode = data.routeMode || 'workspace';
+    quickState.bindings = data.bindings || {};
+    if (Array.isArray(data.recentWorkspaces) && data.recentWorkspaces.length > 0) {
+      quickState.recentWorkspaces = data.recentWorkspaces;
+      syncWorkspaceDatalist();
+    }
+    quickState.autoAttachNewThreads = Boolean(data.autoAttachNewThreads);
+    quickState.defaultDesktopMembers = Array.isArray(data.defaultDesktopMembers) ? data.defaultDesktopMembers : [];
+    quickState.defaultWorkspace = data.defaultWorkspace || DEFAULT_WORKSPACE;
+    renderQuickbarState();
+    setQuickStatus('');
+    triggerAgentsBarRefresh();
   }
 
   async function refreshQuickbar(threadId, { allowRetry = true } = {}) {
     if (!threadId) return;
-    quickState.threadId = threadId;
-    try {
-      const resp = await rawFetch(`${CONTROL_API}/api/desktop-agents?threadId=${encodeURIComponent(threadId)}`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      quickState.online = true;
-      quickState.attached = new Set(Array.isArray(data.attached) ? data.attached : []);
-      quickState.routeMode = data.routeMode || 'workspace';
-      quickState.bindings = data.bindings || {};
-      if (Array.isArray(data.recentWorkspaces) && data.recentWorkspaces.length > 0) {
-        quickState.recentWorkspaces = data.recentWorkspaces;
-        syncWorkspaceDatalist();
-      }
-      quickState.autoAttachNewThreads = Boolean(data.autoAttachNewThreads);
-      quickState.defaultDesktopMembers = Array.isArray(data.defaultDesktopMembers) ? data.defaultDesktopMembers : [];
-      quickState.defaultWorkspace = data.defaultWorkspace || DEFAULT_WORKSPACE;
+    const version = ++refreshVersion;
+    if (quickState.threadId !== threadId) {
+      quickState.threadId = threadId;
+      quickState.attached.clear();
+      quickState.bindings = {};
+      quickState.routeMode = 'workspace';
+      quickState.defaultWorkspace = '';
       renderQuickbarState();
-      setQuickStatus('');
-      triggerAgentsBarRefresh();
+    }
+    setQuickStatus('');
+    renderRouteStatus();
+    try {
+      const data = await readRoute(threadId);
+      if (version !== refreshVersion || getActiveThreadId() !== threadId) return;
+      updateQuickbar(data);
 
       // 新建群刚切入时 Router 可能仍在 1 秒防抖窗口内，自动延迟 1.5 秒补刷一次
       if (allowRetry && quickState.attached.size === 0 && quickState.autoAttachNewThreads) {
@@ -287,10 +352,10 @@
           }
         }, 1500);
       }
-    } catch {
+    } catch (error) {
+      if (version !== refreshVersion || getActiveThreadId() !== threadId) return;
       quickState.online = false;
-      renderQuickbarState();
-      setQuickStatus('未连上控制端口 39766（请重启一次多Agent群聊控制台）', true);
+      if (!routeSaves.has(threadId)) setQuickStatus(error.message, true);
     }
   }
 
@@ -315,17 +380,20 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data.ok !== true) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (threadId !== getActiveThreadId()) return;
 
       if (isAttached) {
         quickState.attached.delete(agentKey);
+        delete quickState.bindings[agentKey];
         setQuickStatus(`已从本群移除 ${agentKey}（后续 @ 不再唤醒）`);
       } else {
         quickState.attached.add(agentKey);
-        setQuickStatus(
-          data.sessionId
-            ? `已接入 ${agentKey}（已自动绑定活跃会话）`
-            : `已接入 ${agentKey}（打开对应工作区窗口后自动切换生效）`,
-        );
+        quickState.bindings[agentKey] = data;
+        if (data.needsManualBind) {
+          setQuickStatus('已登记，需手动绑定目标会话');
+        } else {
+          setQuickStatus(data.sessionId ? '已绑定活跃会话' : '正在等待工作区会话');
+        }
       }
       renderQuickbarState();
       triggerAgentsBarRefresh();
@@ -390,38 +458,8 @@
       return;
     }
 
-    quickState.loading = true;
-    setQuickStatus('正在切换路由模式...');
-    try {
-      const topic = String(document.getElementById('thread-title')?.textContent || '').trim();
-      const resp = await rawFetch(`${CONTROL_API}/api/threads/${encodeURIComponent(threadId)}/route-mode`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ routeMode, workspace, topic }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || data.ok !== true) throw new Error(data.error || `HTTP ${resp.status}`);
-
-      quickState.routeMode = data.routeMode || routeMode;
-      quickState.defaultWorkspace = data.workspace || workspace || quickState.defaultWorkspace;
-      quickState.bindings = data.bindings || {};
-      if (Array.isArray(data.attached)) {
-        quickState.attached = new Set(data.attached);
-      }
-      renderQuickbarState();
-      triggerAgentsBarRefresh();
-
-      const modeLabel = ROUTE_MODE_OPTIONS.find((o) => o.value === quickState.routeMode)?.shortLabel || quickState.routeMode;
-      setQuickStatus(
-        quickState.routeMode === 'new'
-          ? `已切换「${modeLabel}」：旧窗口已隔离，在桌面端新开对话后自动绑定`
-          : `已切换「${modeLabel}」(${quickState.defaultWorkspace})`,
-      );
-    } catch (err) {
-      setQuickStatus(`切换失败：${err?.message || err}`, true);
-    } finally {
-      quickState.loading = false;
-    }
+    const topic = String(document.getElementById('thread-title')?.textContent || '').trim();
+    await saveRoute(threadId, { routeMode, workspace, topic });
   }
 
   function ensureQuickbar() {
@@ -517,6 +555,7 @@
 
       const applyModeBtn = document.createElement('button');
       applyModeBtn.type = 'button';
+      applyModeBtn.id = QUICKBAR_ID + '-apply';
       applyModeBtn.textContent = '应用';
       applyModeBtn.style.cssText = [
         'cursor:pointer',
@@ -564,6 +603,21 @@
       msg.id = `${QUICKBAR_ID}-msg`;
       msg.style.cssText = 'margin-left:6px;font-size:11px;';
       bar.appendChild(msg);
+
+      const routeStatus = document.createElement('span');
+      routeStatus.id = QUICKBAR_ID + '-route-status';
+      routeStatus.setAttribute('role', 'status');
+      bar.appendChild(routeStatus);
+      const retry = document.createElement('button');
+      retry.id = QUICKBAR_ID + '-retry';
+      retry.type = 'button';
+      retry.hidden = true;
+      retry.addEventListener('click', () => {
+        const threadId = getActiveThreadId();
+        const state = routeSaves.get(threadId);
+        if (state) void saveRoute(threadId, state.payload, state.saved);
+      });
+      bar.appendChild(retry);
 
       header.insertAdjacentElement('afterend', bar);
       renderQuickbarState();
@@ -689,12 +743,16 @@
           throw new Error(data.error || `HTTP ${resp.status}`);
         }
 
+        if (threadId !== getActiveThreadId()) return;
         quickState.attached.add(agentKey);
+        quickState.bindings[agentKey] = data;
         renderQuickbarState();
         triggerAgentsBarRefresh();
 
         const deliveryStatus = data.delivery?.status || 'none';
-        if (data.sessionId && deliveryStatus === 'delivered') {
+        if (data.needsManualBind) {
+          setModalStatus('已登记，需手动绑定目标会话。');
+        } else if (data.sessionId && deliveryStatus === 'delivered') {
           setModalStatus(`已热登记并唤醒 ${agentKey} 桌面版（会话 ${data.sessionId.slice(0, 8)}…），正在加入本群。`);
         } else if (data.sessionId) {
           setModalStatus(`已登记并绑定 ${agentKey}（${data.sessionId.slice(0, 8)}…），唤醒状态：${data.delivery?.detail || deliveryStatus}。`);
@@ -718,13 +776,41 @@
     }, true);
   }
 
-  /**
-   * 增强「创建新主题」弹窗：
-   * 1. 注入必填下拉列表「路由模式 *」（当前会话 / 指定目录 / 开启新对话），未选或漏填目录时拦截提交；
-   * 2. 每次新打开弹窗时自动切一次 thread_only（默认静默接入四端桌面，不默认带 CLI）；
-   * 3. 为工作目录绑定常用目录 datalist 快捷下拉；
-   * 4. 提交通过后记录 pendingCreateRoute，在 POST /api/threads 成功后立即同步写入 Group Router。
-   */
+  // 两个建群按钮和标题框回车共用此入口。只包装本次提交的 API，避免并发建群互相串用目录。
+  function bindCreateRoute() {
+    const modals = window.AcbModals;
+    if (!modals?.submitThreadModal || modals.acbRouteBound) return;
+    const submit = modals.submitThreadModal;
+    modals.acbRouteBound = true;
+    modals.submitThreadModal = async function (deps) {
+      syncCreateThreadModalDefaults();
+      const selector = document.getElementById(CREATE_ROUTE_SELECT_ID);
+      const error = document.getElementById(CREATE_ROUTE_ERR_ID);
+      const wsInput = document.getElementById('modal-workspace');
+      const routeMode = selector?.value;
+      const workspace = String(wsInput?.value || '').trim();
+      if (!ROUTE_MODE_OPTIONS.some((item) => item.value === routeMode)) {
+        if (error) error.textContent = '请先选择路由模式。';
+        selector?.focus();
+        return;
+      }
+      if (routeMode !== 'current' && !workspace) {
+        if (error) error.textContent = '请填写目标工作目录。';
+        wsInput?.focus();
+        return;
+      }
+      if (error) error.textContent = '';
+      const api = async (path, options) => {
+        const result = await deps.api(path, options);
+        if (path === '/api/threads' && options?.method === 'POST' && result?.id) {
+          void saveRoute(result.id, { routeMode, workspace, topic: result.topic || '' });
+        }
+        return result;
+      };
+      return submit.call(this, { ...deps, api });
+    };
+  }
+
   function syncCreateThreadModalDefaults() {
     const wsInput = document.getElementById('modal-workspace');
     const threadOnlyRadio = document.querySelector('input[name="thread-launch-mode"][value="thread_only"]');
@@ -781,35 +867,6 @@
       });
     }
 
-    // 绑定建群弹窗提交按钮必填校验拦截器
-    const submitBtn = modalRoot?.querySelector('#btn-create-thread-submit, #modal-create-submit, button[type="submit"], .btn-primary');
-    if (submitBtn && submitBtn.dataset.acbRouteBound !== '1') {
-      submitBtn.dataset.acbRouteBound = '1';
-      submitBtn.addEventListener('click', (ev) => {
-        const sel = document.getElementById(CREATE_ROUTE_SELECT_ID);
-        const errEl = document.getElementById(CREATE_ROUTE_ERR_ID);
-        const routeMode = String(sel?.value || '').trim();
-        const workspace = String(wsInput?.value || '').trim();
-
-        if (!['current', 'workspace', 'new'].includes(routeMode)) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          if (errEl) errEl.textContent = '请先在下拉列表中选择「AI 协同路由模式」（必填）后再创建。';
-          sel?.focus();
-          return;
-        }
-        if ((routeMode === 'workspace' || routeMode === 'new') && !workspace) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          if (errEl) errEl.textContent = '选择「指定目录」或「开启新对话」时，下方工作目录为必填项。';
-          wsInput?.focus();
-          return;
-        }
-        if (errEl) errEl.textContent = '';
-        pendingCreateRoute = { routeMode, workspace };
-      }, true);
-    }
-
     // 仅在弹窗由隐藏变为显示的那一次重置默认状态，之后完全尊重用户手动选择
     if (!quickState.createModalOpen) {
       quickState.createModalOpen = true;
@@ -840,6 +897,7 @@
   }
 
   function wireAll() {
+    bindCreateRoute();
     ensureQuickbar();
     syncCreateThreadModalDefaults();
 
@@ -900,5 +958,9 @@
       scheduleWireAll();
     });
   }
+
+  import('/static/desktop-agents-ui/approval-ui.mjs')
+    .then(({ mountApprovals }) => mountApprovals(getActiveThreadId, CONTROL_API))
+    .catch(error => console.warn('协作授权面板加载失败', error));
 })();
 

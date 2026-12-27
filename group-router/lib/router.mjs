@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { buildDedupKey } from './state.mjs';
+import { describeBinding, isManualBinding, matchesWorkspace, routeModeOf, setSessionBinding, targetWorkspace } from './discovery.mjs';
 
 /**
  * 本机四端桌面版默认接入预设（用于新群聊热登记时自动填充成员配置）。
@@ -134,10 +135,9 @@ export class GroupRouter {
     // 每个会话绑定维护一条串行 Promise 队列，确保忙窗口不并发插队
     this._sessionQueues = new Map();
     this._threadSyncs = new Map();
-    // 记录每个线程连续 Agent->Agent 自动接力跳数，防无限互 @ 死循环
-    this._autoHops = new Map();
     // 节流记录每个线程上次主动后台检查新会话的时间戳
     this._lastAutoSwitchCheck = new Map();
+    this._routingUpdates = new Set();
     // 节流记录上次扫描新群聊线程的时间戳
     this._lastNewThreadCheck = 0;
     this._stopped = false;
@@ -152,15 +152,6 @@ export class GroupRouter {
     const trusted = (this.config.trustedHumanAuthors || ['human']).map((s) => s.toLowerCase());
     const name = String(msg.author_name || msg.author || '').toLowerCase();
     return msg.role === 'user' && trusted.includes(name);
-  }
-
-  /**
-   * 判断消息是否为总结收口帖（汇总帖绝不再次触发派单，防循环）。
-   */
-  isSummaryPost(msg) {
-    return /^\[round:[a-z0-9_-]+\]\s*(?:\[summary:(final|partial)\]|最终汇总[：:])/i.test(
-      String(msg.content || '').trim(),
-    );
   }
 
   /**
@@ -217,20 +208,21 @@ export class GroupRouter {
       .sort((a, b) => Number(a.seq) - Number(b.seq));
 
     for (const msg of pending) {
-      await this.handleMessage(threadId, threadCfg, msg);
+      if (this._routingUpdates.has(threadId)) return;
+      await this.handleMessage(threadId, this.config.threads[threadId], msg);
       // 游标推进与本条引发的状态变化统一原子落盘
       this.store.advanceCursor(threadId, Number(msg.seq));
       this.store.save();
     }
 
     // 检查是否存在已超时但尚未收口的活跃轮次
-    await this.checkRoundTimeouts(threadId, threadCfg);
+    await this.checkRoundTimeouts(threadId, this.config.threads[threadId]);
   }
 
   /**
    * 处理单条增量群消息：
-   * 1. 真实群 Agent 发帖：先正常记账其原轮次回执；若非总结帖且含有效 @，在 maxAutoHops 护栏内派单唤醒被 @ 成员。
-   * 2. 可信人类发帖：重置连续自动跳数；仅当含有效 @ 时唤醒被点名成员，无 @ 不唤醒任何 Agent。
+   * 1. Agent 回帖只记账，正文和结构化点名均不能替用户扩大发言范围。
+   * 2. 可信人类发帖：仅当含有效 @ 时唤醒被点名成员，无 @ 不唤醒任何 Agent。
    * 3. 汇总官严格从本轮已被点名的成员中产生，绝不唤醒未点名的第三方。
    */
   async handleMessage(threadId, threadCfg, msg) {
@@ -239,7 +231,6 @@ export class GroupRouter {
     const isHuman = this.isTrustedHumanMessage(msg);
 
     if (isHuman) {
-      this._autoHops.set(threadId, 0);
       const targets = this.resolveMentionTargets(msg, members, 'human');
       if (targets.length > 0) {
         await this._startRoundAndDispatch(threadId, threadCfg, msg, 'human', targets);
@@ -249,24 +240,7 @@ export class GroupRouter {
 
     if (!senderKey) return;
 
-    // 1. 先记录该 Agent 对已有活跃轮次的回执（或总结关单）
     await this._recordMemberReply(threadId, threadCfg, msg, senderKey);
-
-    // 2. 总结收口帖不再触发新的派单
-    if (this.isSummaryPost(msg)) return;
-
-    // 3. 若该 Agent 在正文中明确 @ 了其他成员，在 maxAutoHops 限制内生效
-    const targets = this.resolveMentionTargets(msg, members, senderKey);
-    if (targets.length === 0) return;
-
-    const maxHops = Number(this.config.maxAutoHops ?? 2);
-    const usedHops = this._autoHops.get(threadId) ?? 0;
-    if (maxHops > 0 && usedHops >= maxHops) {
-      this.logger.warn(`[hop-guard] 线程 ${threadId} 连续 Agent->Agent 自动接力已达上限 (${maxHops})，跳过 seq=${msg.seq}`);
-      return;
-    }
-    this._autoHops.set(threadId, usedHops + 1);
-    await this._startRoundAndDispatch(threadId, threadCfg, msg, senderKey, targets);
   }
 
   /**
@@ -332,7 +306,8 @@ export class GroupRouter {
         text: prompt,
       });
 
-      if (res.status === 'unconnected' && expectedResponders.includes(agentKey)) {
+      if (['unconnected', 'blocked_workspace_mismatch', 'needs_manual_bind'].includes(res.status) &&
+          expectedResponders.includes(agentKey)) {
         if (!round.unconnected.includes(agentKey)) {
           round.unconnected.push(agentKey);
         }
@@ -463,17 +438,10 @@ export class GroupRouter {
    */
   _isAutoSwitchEnabled(threadCfg, member) {
     if (!this.discovery || !member || member.transport === 'unconnected') return false;
-    if (threadCfg?.routeMode === 'current') return false;
+    if (routeModeOf(threadCfg) === 'current' || isManualBinding(threadCfg, member)) return false;
     if (member.autoSwitch === false) return false;
     if (threadCfg?.autoSwitch === false || threadCfg?.autoSwitch?.enabled === false) return false;
     return Boolean(threadCfg?.autoSwitch === true || threadCfg?.autoSwitch?.enabled === true || member.autoSwitch === true);
-  }
-
-  /**
-   * 获取成员期望的工作区过滤路径。
-   */
-  _getTargetWorkspace(threadCfg, member) {
-    return member?.workspace || threadCfg?.autoSwitch?.workspace || threadCfg?.workspace || '';
   }
 
   /**
@@ -501,35 +469,26 @@ export class GroupRouter {
     }
   }
 
-  /**
-   * 尝试为单个成员查找更佳活跃会话并热更新内存与 config.json。
-   * 在 new 模式下会排除建群前已存在的旧会话 ID，捕获到新会话后自动清除排除表并稳定绑定。
-   */
+  /** 新对话模式保留排除清单，自愈也不能回退到建群前的会话。 */
   async _tryAutoSwitchMember({ threadId, threadCfg, agentKey, member, currentSessionAlive = true }) {
-    if (!this._isAutoSwitchEnabled(threadCfg, member)) return false;
-    const workspace = this._getTargetWorkspace(threadCfg, member);
-    const excludeIds = Array.isArray(member.excludedSessionIds) && member.excludedSessionIds.length > 0
-      ? member.excludedSessionIds
-      : null;
-    // 在 new 模式下已绑定新会话后不再主动漂移，防止新开的对话又被切走
-    if (threadCfg?.routeMode === 'new' && member.sessionId && !excludeIds && currentSessionAlive) {
-      return false;
+    if (this._routingUpdates.has(threadId) || !this._isAutoSwitchEnabled(threadCfg, member)) return false;
+    const mode = routeModeOf(threadCfg);
+    const workspace = targetWorkspace(threadCfg, member);
+    const prev = member.sessionId;
+    if (mode === 'new') {
+      if (!Array.isArray(member.excludedSessionIds)) return false;
+      if (prev && currentSessionAlive) return false;
     }
     const best = await this.discovery.pickBestSession({
       agentKey,
       member,
       workspace,
-      allowUnscoped: Boolean(excludeIds),
-      currentSessionAlive: excludeIds ? false : currentSessionAlive,
-      excludeIds,
+      excludeIds: member.excludedSessionIds,
     });
-    if (!best?.id || best.id === member.sessionId) return false;
-
-    const prev = member.sessionId;
+    if (this._routingUpdates.has(threadId) || !best?.id || best.id === prev || member.sessionId !== prev ||
+        this.config.threads[threadId]?.members?.[agentKey] !== member) return false;
     member.sessionId = best.id;
-    if (excludeIds) {
-      delete member.excludedSessionIds;
-    }
+    delete member.manualBinding;
     this.logger.log(`[auto-switch] 线程 ${threadId} 成员 ${agentKey} 已自动切换会话: ${prev || '(空)'} -> ${best.id}`);
     if (typeof this.onConfigPersist === 'function') {
       await this.onConfigPersist(this.config);
@@ -545,6 +504,27 @@ export class GroupRouter {
       return `【Group Router 唤醒】[round:${roundId}] 任务 ${taskId}（线程 ${threadId}）有新用户消息 seq=${seq}。你是本轮主责，请按 group-collab 协议只读补读该消息并响应或拆解分工（不越权写入）。`;
     }
     return `【Group Router 分工唤醒】[round:${roundId}] 任务 ${taskId}（线程 ${threadId}）在 seq=${seq} 提及了你。请按 group-collab 协议只读补读增量并在群里回帖（请在回帖中带上 [round:${roundId}] 便于汇总官收口，不越权写入）。`;
+  }
+
+  /** 在队列实际投递时核验目录，避免旧配置、已关闭会话或重新绑定造成错投。 */
+  async _validateBinding(threadCfg, agentKey, member) {
+    const mode = routeModeOf(threadCfg);
+    if (!member?.sessionId || member.transport === 'unconnected') {
+      return { status: 'unconnected', detail: '尚未绑定可投递会话' };
+    }
+    if (mode === 'current') return null;
+
+    const blocked = { status: 'blocked_workspace_mismatch', detail: '无法核对会话与群目录，已阻止投递' };
+    const workspace = targetWorkspace(threadCfg, member);
+    if (!workspace.trim() || !this.discovery?.listSessions || member.excludedSessionIds?.includes(member.sessionId)) {
+      return blocked;
+    }
+    const sessions = await this.discovery.listSessions({ agentKey, member }).catch(() => []);
+    const bound = sessions.find(session => session.id === member.sessionId);
+    if (!bound) return blocked;
+    if (bound.hasCwd && bound.cwd) return matchesWorkspace(bound.cwd, workspace) ? null : blocked;
+    if (!bound.hasCwd && isManualBinding(threadCfg, member)) return null;
+    return { status: 'needs_manual_bind', detail: '无法获取会话目录，请核对后手工绑定' };
   }
 
   /**
@@ -575,7 +555,14 @@ export class GroupRouter {
       });
       this.store.save();
 
-      result = await this.adapters.deliver({ agentKey, member, text, messageId });
+      const snapshot = { ...member, sessionId };
+      result = await this._validateBinding(threadCfg, agentKey, snapshot);
+      if (this._routingUpdates.has(threadId) || this.config.threads[threadId]?.members?.[agentKey] !== member ||
+          member?.sessionId !== sessionId) {
+        result = { status: 'unconnected', detail: '成员或会话绑定已改变，取消旧投递' };
+      } else if (!result) {
+        result = await this.adapters.deliver({ agentKey, member: snapshot, text, messageId });
+      }
       this.store.setDelivery(dedupKey, {
         messageId,
         threadId,
@@ -592,7 +579,8 @@ export class GroupRouter {
     await next;
 
     // 投递失败自愈：旧会话已关闭/失联时尝试自动切到当前工作区最新活跃会话并重试一次
-    if (allowHeal && result?.status === 'failed' && this._isAutoSwitchEnabled(threadCfg, member)) {
+    if (allowHeal && ['failed', 'blocked_workspace_mismatch'].includes(result?.status) &&
+        this._isAutoSwitchEnabled(threadCfg, member)) {
       const switched = await this._tryAutoSwitchMember({
         threadId,
         threadCfg,
@@ -608,6 +596,62 @@ export class GroupRouter {
     return result;
   }
 
+  /** 新对话先记录已存在的会话。探测失败时保持待绑定，不能把所有旧会话当作新会话。 */
+  async _initializeBinding(threadCfg, agentKey, member) {
+    const mode = routeModeOf(threadCfg);
+    member.sessionId = '';
+    delete member.manualBinding;
+    delete member.excludedSessionIds;
+    if (!this.discovery) return;
+
+    if (mode === 'new') {
+      const existing = await this.discovery.listSessions({ agentKey, member }).catch(() => null);
+      if (existing) member.excludedSessionIds = existing.map(session => session.id).filter(Boolean);
+      return;
+    }
+    const best = await this.discovery.pickBestSession({
+      agentKey,
+      member,
+      workspace: mode === 'current' ? '' : targetWorkspace(threadCfg, member),
+      allowUnscoped: mode === 'current',
+    }).catch(() => null);
+    member.sessionId = best?.id || '';
+  }
+
+  /** 路由切换期间先完成所有成员的发现，保存成功后再对投递队列可见。 */
+  async _updateRouting(threadId, update) {
+    if (this._routingUpdates.has(threadId)) {
+      throw Object.assign(new Error('该群正在更新路由，请稍后重试'), { statusCode: 409 });
+    }
+    this._routingUpdates.add(threadId);
+    try {
+      const draft = structuredClone(this.config.threads?.[threadId]);
+      const next = await update(draft);
+      const threads = { ...this.config.threads, [threadId]: next };
+      await this.onConfigPersist?.({ ...this.config, threads });
+      this.config.threads ??= {};
+      this.config.threads[threadId] = next;
+      return next;
+    } finally {
+      this._routingUpdates.delete(threadId);
+    }
+  }
+
+  /** 仅允许本机 CLI 对当前路由执行绑定，投递时仍复查会话目录。 */
+  async bindSession({ threadId, agentKey, sessionId, transport, mode, workspace, manual }) {
+    await this._updateRouting(threadId, async (draft) => {
+      const member = draft?.members?.[agentKey];
+      if (!member || mode !== routeModeOf(draft) || workspace !== targetWorkspace(draft, member)) {
+        throw Object.assign(new Error('路由已变化，请重新核对群目录和成员'), { statusCode: 409 });
+      }
+      member.transport = transport;
+      setSessionBinding(draft, member, sessionId, manual === true);
+      const blocked = await this._validateBinding(draft, agentKey, member);
+      if (blocked) throw Object.assign(new Error(blocked.detail), { statusCode: 400 });
+      return draft;
+    });
+  }
+
   /**
    * 动态热登记新群聊线程并接入指定桌面版成员（支持立即发现工作区会话并发送入群唤醒）。
    */
@@ -616,60 +660,23 @@ export class GroupRouter {
     if (!preset) {
       throw new Error(`不支持的桌面端成员: ${agentKey}`);
     }
-    if (!this.config.threads) {
-      this.config.threads = {};
-    }
-    if (!this.config.threads[threadId]) {
-      this.config.threads[threadId] = {
+    const threadCfg = await this._updateRouting(threadId, async (draft) => {
+      draft ??= {
         taskId: taskId || `thread-${threadId.slice(0, 8)}`,
         summaryOwner: agentKey,
         waitForAllReplies: true,
-        autoSwitch: {
-          enabled: true,
-          workspace,
-          intervalMs: Number(this.config.autoSwitchIntervalMs ?? 15_000),
-        },
+        routeMode: 'workspace',
+        autoSwitch: { enabled: true, workspace, intervalMs: Number(this.config.autoSwitchIntervalMs ?? 15_000) },
         members: {},
       };
-    }
-
-    const threadCfg = this.config.threads[threadId];
-    if (!threadCfg.members) threadCfg.members = {};
-    if (workspace) {
-      threadCfg.autoSwitch = {
-        ...(typeof threadCfg.autoSwitch === 'object' ? threadCfg.autoSwitch : {}),
-        enabled: true,
-        workspace,
-        intervalMs: Number(threadCfg.autoSwitch?.intervalMs ?? this.config.autoSwitchIntervalMs ?? 15_000),
-      };
-    }
-
-    const existing = threadCfg.members[agentKey] || {};
-    const member = {
-      ...preset,
-      ...existing,
-      transport: preset.transport,
-      workspace,
-    };
-    threadCfg.members[agentKey] = member;
-
-    // 尝试按工作区自动发现对应桌面端最新活跃会话
-    if (this.discovery) {
-      const best = await this.discovery.pickBestSession({
-        agentKey,
-        member,
-        workspace,
-        allowUnscoped: true,
-        currentSessionAlive: false,
-      }).catch(() => null);
-      if (best?.id) {
-        member.sessionId = best.id;
-      }
-    }
-
-    if (typeof this.onConfigPersist === 'function') {
-      await this.onConfigPersist(this.config);
-    }
+      draft.members ??= {};
+      workspace = targetWorkspace(draft, draft.members[agentKey]) || workspace;
+      const member = { ...preset, ...draft.members[agentKey], transport: preset.transport, workspace };
+      draft.members[agentKey] = member;
+      await this._initializeBinding(draft, agentKey, member);
+      return draft;
+    });
+    const member = threadCfg.members[agentKey];
 
     let delivery = null;
     if (wakeNow && member.sessionId) {
@@ -678,11 +685,8 @@ export class GroupRouter {
         `【Group Router 新群接入通知】已将你的桌面端登记到群聊 ${label}（线程 ${threadId}，工作区 ${workspace}）。`,
         `请按 group-collab 协议只读查看该群聊最新消息，并复用你的固定身份回复报到（不越权修改任何文件）。`,
       ].join('\n');
-      delivery = await this.adapters.deliver({
-        agentKey,
-        member,
-        text: notice,
-        messageId: `gr-join-${randomUUID()}`,
+      delivery = await this._enqueueDelivery({
+        threadId, threadCfg, seq: `join-${randomUUID()}`, agentKey, member, text: notice,
       });
     }
 
@@ -690,8 +694,7 @@ export class GroupRouter {
       ok: true,
       threadId,
       agentKey,
-      sessionId: member.sessionId || '',
-      workspace,
+      ...describeBinding(threadCfg, member),
       delivery,
     };
   }
@@ -701,6 +704,9 @@ export class GroupRouter {
    * 保留空的 threads[threadId] 条目以防新群自动发现把已手动清空的线程重新加回。
    */
   async detachDesktopMember({ threadId, agentKey }) {
+    if (this._routingUpdates.has(threadId)) {
+      throw Object.assign(new Error('该群正在更新路由，请稍后重试'), { statusCode: 409 });
+    }
     const threadCfg = this.config.threads?.[threadId];
     if (!threadCfg?.members || !Object.hasOwn(threadCfg.members, agentKey)) {
       return {
@@ -749,99 +755,46 @@ export class GroupRouter {
       throw Object.assign(new Error(`路由模式为 ${mode} 时，目标目录 workspace 为必填项`), { statusCode: 400 });
     }
 
-    if (!this.config.threads) this.config.threads = {};
-    if (!this.config.threads[threadId]) {
+    const threadCfg = await this._updateRouting(threadId, async (draft) => {
+      const effectiveWs = cleanWs || draft?.autoSwitch?.workspace || draft?.workspace || this.config.defaultWorkspace;
       const targetKeys = Array.isArray(members) && members.length > 0
         ? members
         : (Array.isArray(this.config.defaultDesktopMembers) && this.config.defaultDesktopMembers.length > 0
           ? this.config.defaultDesktopMembers
           : ['codex', 'gemini', 'dsh', 'claude']);
-      const membersObj = {};
-      for (const k of targetKeys) {
-        const key = String(k || '').trim().toLowerCase().replace(/^desktop:/, '');
-        const preset = getDesktopMemberPreset(key);
-        if (preset) membersObj[key] = { ...preset, workspace: cleanWs || this.config.defaultWorkspace || './workspace' };
+      if (!draft) {
+        const selected = {};
+        for (const rawKey of targetKeys) {
+          const key = String(rawKey || '').trim().toLowerCase().replace(/^desktop:/, '');
+          const preset = getDesktopMemberPreset(key);
+          if (preset) selected[key] = preset;
+        }
+        draft = {
+          taskId: taskId || `thread-${threadId.slice(0, 8)}`,
+          summaryOwner: Object.keys(selected)[0] || 'codex',
+          waitForAllReplies: true,
+          members: selected,
+        };
       }
-      const firstKey = Object.keys(membersObj)[0] || 'codex';
-      this.config.threads[threadId] = {
-        taskId: taskId || `thread-${threadId.slice(0, 8)}`,
-        summaryOwner: firstKey,
-        waitForAllReplies: true,
-        routeMode: mode,
-        autoSwitch: {
-          enabled: mode !== 'current',
-          workspace: cleanWs || this.config.defaultWorkspace || './workspace',
-          intervalMs: Number(this.config.autoSwitchIntervalMs ?? 15_000),
-        },
-        members: membersObj,
+      draft.members ??= {};
+      draft.routeMode = mode;
+      draft.autoSwitch = {
+        ...(typeof draft.autoSwitch === 'object' ? draft.autoSwitch : {}),
+        enabled: mode !== 'current',
+        workspace: effectiveWs || '',
+        intervalMs: Number(draft.autoSwitch?.intervalMs ?? this.config.autoSwitchIntervalMs ?? 15_000),
       };
-    }
+      await Promise.all(Object.entries(draft.members).map(([agentKey, member]) => {
+        member.workspace = draft.autoSwitch.workspace;
+        return this._initializeBinding(draft, agentKey, member);
+      }));
+      return draft;
+    });
 
-    const threadCfg = this.config.threads[threadId];
-    if (!threadCfg.members) threadCfg.members = {};
-    const effectiveWs = cleanWs || threadCfg.autoSwitch?.workspace || this.config.defaultWorkspace || './workspace';
-    threadCfg.routeMode = mode;
-    threadCfg.autoSwitch = {
-      ...(typeof threadCfg.autoSwitch === 'object' ? threadCfg.autoSwitch : {}),
-      enabled: mode !== 'current',
-      workspace: effectiveWs,
-      intervalMs: Number(threadCfg.autoSwitch?.intervalMs ?? this.config.autoSwitchIntervalMs ?? 15_000),
-    };
-
-    // 并行按新路由模式刷新各成员绑定
-    const entries = Object.entries(threadCfg.members);
-    await Promise.all(
-      entries.map(async ([agentKey, member]) => {
-        member.workspace = effectiveWs;
-        if (!this.discovery) return;
-
-        if (mode === 'current') {
-          delete member.excludedSessionIds;
-          const best = await this.discovery.pickBestSession({
-            agentKey,
-            member,
-            workspace: '',
-            allowUnscoped: true,
-            currentSessionAlive: false,
-          }).catch(() => null);
-          if (best?.id) {
-            member.sessionId = best.id;
-          }
-          return;
-        }
-
-        if (mode === 'workspace') {
-          delete member.excludedSessionIds;
-          const best = await this.discovery.pickBestSession({
-            agentKey,
-            member,
-            workspace: effectiveWs,
-            allowUnscoped: false,
-            currentSessionAlive: false,
-          }).catch(() => null);
-          member.sessionId = best?.id || '';
-          return;
-        }
-
-        if (mode === 'new') {
-          const existing = await this.discovery.listSessions({ agentKey, member }).catch(() => []);
-          member.excludedSessionIds = existing.map((s) => s?.id).filter(Boolean);
-          member.sessionId = '';
-        }
-      }),
-    );
-
-    if (typeof this.onConfigPersist === 'function') {
-      await this.onConfigPersist(this.config);
-    }
-
+    const effectiveWs = threadCfg.autoSwitch.workspace;
     const bindings = {};
-    for (const [k, m] of Object.entries(threadCfg.members)) {
-      bindings[k] = {
-        sessionId: m.sessionId || '',
-        workspace: m.workspace || effectiveWs,
-        pendingNew: Boolean(mode === 'new' && !m.sessionId),
-      };
+    for (const [key, member] of Object.entries(threadCfg.members)) {
+      bindings[key] = describeBinding(threadCfg, member);
     }
 
     this.logger.log(`[route-mode] 线程 ${threadId} (${topic || threadCfg.taskId}) 已切换路由模式: ${mode} (workspace=${effectiveWs})`);
@@ -944,8 +897,7 @@ export class GroupRouter {
               agentKey,
               member,
               workspace,
-              allowUnscoped: true,
-              currentSessionAlive: false,
+              allowUnscoped: false,
             }).catch(() => null);
             if (best?.id) {
               member.sessionId = best.id;
@@ -962,10 +914,12 @@ export class GroupRouter {
       const keys = Object.keys(membersObj);
       if (keys.length === 0) continue;
 
-      // 组齐后一次性原子挂入 config.threads，杜绝首条 @ 竞态漏派
+      // 等待探测时，前端可能已提交用户指定的路由，不能用自动发现的默认值覆盖。
+      if (this._routingUpdates.has(tid) || Object.hasOwn(this.config.threads, tid)) continue;
       this.config.threads[tid] = {
         taskId: `thread-${tid.slice(0, 8)}`,
         summaryOwner: keys[0],
+        routeMode: 'workspace',
         waitForAllReplies: true,
         autoSwitch: {
           enabled: true,

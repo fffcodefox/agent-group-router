@@ -9,7 +9,9 @@ import { pathToFileURL } from 'node:url';
  */
 export function normalizeWorkspacePath(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
-  let normalized = rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const value = rawPath.trim().replace(/\\/g, '/');
+  if (/^\/+$/u.test(value)) return '/';
+  let normalized = value.replace(/\/+$/, '');
   if (/^[a-zA-Z]:$/.test(normalized)) {
     normalized += '/';
   }
@@ -26,6 +28,57 @@ export function matchesWorkspace(candidateCwd, workspaceFilter) {
   const cand = normalizeWorkspacePath(candidateCwd);
   if (!cand) return false;
   return cand === target;
+}
+
+/** 群目录优先，兼容旧配置只将目录记录在成员上的情况。 */
+export function targetWorkspace(thread, member) {
+  return thread.autoSwitch?.workspace || thread.workspace || member?.workspace || '';
+}
+
+/** 旧版未保存模式的群，只要记录过目录就必须执行目录校验。 */
+export function routeModeOf(thread) {
+  if (thread?.routeMode) return thread.routeMode;
+  if (!thread || targetWorkspace(thread) || Object.values(thread.members || {}).some(m => m.workspace)) {
+    return 'workspace';
+  }
+  return 'current';
+}
+
+/** 手工确认仅适用于当时的目录和指定会话，换群目录或切换会话后自动失效。 */
+export function isManualBinding(thread, member) {
+  const binding = member.manualBinding;
+  return Boolean(binding && member.sessionId && binding.sessionId === member.sessionId &&
+    binding.transport === member.transport && binding.mode === routeModeOf(thread) &&
+    binding.workspace === normalizeWorkspacePath(targetWorkspace(thread, member)));
+}
+
+/** 将手动确认记录限定在指定会话和当时的群目录。 */
+export function setSessionBinding(thread, member, sessionId, manual) {
+  if (typeof sessionId !== 'string' || !sessionId.trim() || member.excludedSessionIds?.includes(sessionId)) {
+    throw new Error('会话 ID 无效或属于新对话模式下排除的会话');
+  }
+  member.sessionId = sessionId;
+  delete member.manualBinding;
+  if (manual) {
+    member.manualBinding = {
+      sessionId,
+      transport: member.transport,
+      mode: routeModeOf(thread),
+      workspace: normalizeWorkspacePath(targetWorkspace(thread, member)),
+    };
+  }
+}
+
+export function describeBinding(thread, member) {
+  const mode = routeModeOf(thread);
+  const needsManualBind = mode !== 'current' && member.transport === 'antigravity-bridge' &&
+    !isManualBinding(thread, member);
+  return {
+    sessionId: needsManualBind ? '' : member.sessionId || '',
+    workspace: targetWorkspace(thread, member),
+    pendingNew: mode === 'new' && !member.sessionId,
+    needsManualBind,
+  };
 }
 
 /**
@@ -85,10 +138,9 @@ export class SessionDiscovery {
   /**
    * 根据工作区防串台规则挑选最适合当前成员切换的会话。
    * - 支持 excludeIds：在「开启新对话 (new)」模式下过滤掉建群前已存在的旧会话，防止污染旧窗口。
-   * - 有 cwd 能力的端（codex / dsh / claude）：必须严格匹配 workspace（若已配置），绝不误切到其他项目会话。
-   * - 无 cwd 能力的端（antigravity）：仅在原会话失联或显式要求（allowUnscoped）时允许选择最新会话。
+   * - 配置目录后必须匹配真实 cwd，只有明确选择当前会话时才允许无目录。
    */
-  async pickBestSession({ agentKey, member, workspace, allowUnscoped = false, currentSessionAlive = true, excludeIds = null }) {
+  async pickBestSession({ agentKey, member, workspace, allowUnscoped = false, excludeIds = null }) {
     let candidates = await this.listSessions({ agentKey, member });
     if (excludeIds) {
       const excluded = excludeIds instanceof Set ? excludeIds : new Set(Array.isArray(excludeIds) ? excludeIds : []);
@@ -98,19 +150,12 @@ export class SessionDiscovery {
     }
     if (candidates.length === 0) return null;
 
-    const hasWorkspace = Boolean(normalizeWorkspacePath(workspace));
-    const supportsCwd = candidates.some((c) => c.hasCwd);
-
-    if (supportsCwd && hasWorkspace) {
-      return candidates.find((c) => matchesWorkspace(c.cwd, workspace)) || null;
+    if (!normalizeWorkspacePath(workspace)) {
+      return allowUnscoped ? candidates[0] : null;
     }
-
-    if (!supportsCwd && hasWorkspace && !allowUnscoped && currentSessionAlive) {
-      // 无 cwd 元数据的客户端在原会话仍存活时不做被动热切换，防并发窗口误切
-      return null;
-    }
-
-    return candidates[0] || null;
+    return candidates.find((candidate) =>
+      candidate.hasCwd && matchesWorkspace(candidate.cwd, workspace)
+    ) || null;
   }
 
   async _listCodex() {

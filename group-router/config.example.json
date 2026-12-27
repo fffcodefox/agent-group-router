@@ -8,7 +8,6 @@
   "defaultDesktopMembers": ["codex", "gemini", "dsh", "claude"],
   "defaultWorkspace": "./workspace",
   "roundTimeoutMs": 90000,
-  "maxAutoHops": 2,
   "trustedHumanAuthors": ["human"],
   "threads": {
     "<THREAD_UUID>": {
